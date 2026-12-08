@@ -5,6 +5,25 @@ Reads a batch of cases from /input/<id>.in (the only file in /input) and
 writes one answer line per case to /output/<id>.out.  When /input holds no
 file (local runs) it reads stdin and writes stdout instead.
 
+Round 3 (tuning): same exact methods as round 2, with the measured
+hot spots cut down:
+  * branch and bound runs on a small probe budget (1500 nodes weight /
+    value branches, 1200 in the MITM branch) and is skipped in the value
+    branch for n > 150 (it never solves there); its prefix sums use
+    itertools.accumulate and its dfs binds its tables as locals;
+  * meet in the middle prunes each half to its Pareto frontier during
+    enumeration (exact: a dominated subset can never join an optimum)
+    and combines the halves with a one-pass sweep instead of a bisect
+    per left subset;
+  * equal-weight grouping keeps the top values with heapq.nlargest
+    instead of a full sort of every bucket;
+  * the small-case parse is a single pass that also hands its sums to
+    solve_case;
+  * the vectorized parse answers the all-fit case from C-level sums
+    first, and the slow path scans for the all-fit case with an early
+    exit instead of building an items list it then throws away;
+  * the SWAR lane constants are cached per (lanes, bits).
+
 Per case the solver picks the cheapest exact method for the shape at hand:
   * every usable item fits  -> answer is the sum of their values (O(n));
   * weight DP  -> SWAR packed-field DP: dp[w] values are packed as lanes
@@ -41,9 +60,26 @@ the single input file and the single output file.
 import os
 import sys
 from bisect import bisect_right
+from heapq import nlargest
+from itertools import accumulate
 from operator import itemgetter
 
 INF = 1 << 62
+
+# Cache of SWAR lane constants keyed by (lanes, bits): (ones, guard, full,
+# lane_mask).  The same (W, B) recurs across the many small cases of a
+# batch, and rebuilding the big ints each time is pure overhead.
+_SWAR_CACHE = {}
+
+
+def _swar_consts(nlanes, B):
+    key = (nlanes, B)
+    c = _SWAR_CACHE.get(key)
+    if c is None:
+        ones = ((1 << (nlanes * B)) - 1) // ((1 << B) - 1)
+        c = (ones, ones << (B - 1), (1 << (nlanes * B)) - 1, (1 << B) - 1)
+        _SWAR_CACHE[key] = c
+    return c
 
 
 def _ones(nlanes, B):
@@ -93,10 +129,7 @@ def solve_weight_swar(items, W, sumV, maxv):
         ub = sumV
     B = (ub + maxv).bit_length() + 1
     nlanes = W + 1
-    full = (1 << (nlanes * B)) - 1
-    ones = _ones(nlanes, B)
-    H = ones << (B - 1)          # guard bit of every lane
-    lane_mask = (1 << B) - 1
+    ones, H, full, lane_mask = _swar_consts(nlanes, B)
     dp = 0
     for wi, vi in items:
         # Add vi to every lane, then shift: lanes below wi come out 0
@@ -119,9 +152,7 @@ def solve_value_swar(items, W, sumV, sumW):
     per distinct vi."""
     B = max((sumW + 1).bit_length(), (W + 1).bit_length()) + 2
     nlanes = sumV + 1
-    full = (1 << (nlanes * B)) - 1
-    ones = _ones(nlanes, B)
-    H = ones << (B - 1)
+    ones, H, full, _lm = _swar_consts(nlanes, B)
     INF = sumW + 1
     infones = INF * ones
     lowinf = {}
@@ -249,11 +280,9 @@ def solve_bandb(items, W, budget=3000):
         if v1 * w2 < v2 * w1:
             raise _Abort
     n = len(it)
-    pw = [0] * (n + 1)
-    pv = [0] * (n + 1)
-    for i, (w, v) in enumerate(it):
-        pw[i + 1] = pw[i] + w
-        pv[i + 1] = pv[i] + v
+    # Prefix sums via accumulate (C-level) instead of a Python loop.
+    pw = [0] + list(accumulate(map(itemgetter(0), it)))
+    pv = [0] + list(accumulate(map(itemgetter(1), it)))
     best = [0]
     rem = W
     for w, v in it:  # greedy incumbent
@@ -263,7 +292,8 @@ def solve_bandb(items, W, budget=3000):
     nodes = [0]
     br = bisect_right
 
-    def dfs(i, remW, val):
+    def dfs(i, remW, val, pw=pw, pv=pv, it=it, n=n, br=br, best=best,
+            nodes=nodes, budget=budget):
         nodes[0] += 1
         if nodes[0] > budget:
             raise _Abort
@@ -305,39 +335,48 @@ def solve_bandb(items, W, budget=3000):
 
 def solve_mitm(items, W):
     """Meet in the middle: enumerate both halves, Pareto-prune the right
-    half, then binary-search it for every left subset.  Subsets are
-    encoded as one int each, key = (weight << 36) | value: values total
-    at most 32 * 10**9 < 2**36 for n <= 32, so adding two keys never
-    carries into the weight field, and keys sort lexicographically by
-    (weight, value)."""
+    half, then combine with a one-pass sweep.  Subsets are encoded as one
+    int each, key = (weight << 36) | value: values total at most
+    32 * 10**9 < 2**36 for n <= 32, so adding two keys never carries into
+    the weight field, and keys sort lexicographically by (weight, value).
+    Pruning during enumeration is exact: a subset dominated (heavier and
+    no more valuable) by another subset of the same processed items can
+    never join an optimum, since the same completion added to the
+    dominator is at least as good.  The sweep works because the left
+    half comes out weight-sorted, so the remaining capacity only shrinks
+    and the pointer into the right frontier only moves down."""
     M = (1 << 36) - 1
-    h = len(items) // 2
-    right = [0]
-    for w, v in items[h:]:
-        a = (w << 36) | v
-        lim = ((W - w + 1) << 36) - 1  # key <= lim <=> weight <= W - w
-        right += [x + a for x in right if x <= lim]
-    right.sort()
-    rk = []
-    best = -1
-    for x in right:
-        vv = x & M
-        if vv > best:
-            best = vv
-            rk.append(x)
-    left = [0]
-    for w, v in items[:h]:
-        a = (w << 36) | v
-        lim = ((W - w + 1) << 36) - 1
-        left += [x + a for x in left if x <= lim]
+
+    def _enum_prune(half):
+        cur = [0]
+        for w, v in half:
+            a = (w << 36) | v
+            lim = ((W - w + 1) << 36) - 1  # key <= lim <=> weight <= W - w
+            cur += [x + a for x in cur if x <= lim]
+            cur.sort()
+            pr = []
+            best = -1
+            for x in cur:
+                vv = x & M
+                if vv > best:
+                    best = vv
+                    pr.append(x)
+            cur = pr
+        return cur
+
+    right = _enum_prune(items[len(items) // 2:])
+    rw = [x >> 36 for x in right]
+    left = _enum_prune(items[:len(items) // 2])  # weight-sorted
     ans = 0
-    br = bisect_right
+    j = len(rw) - 1
     for x in left:
         w = x >> 36
         v = x & M
-        i = br(rk, ((W - w + 1) << 36) - 1) - 1
-        if i >= 0:
-            t = v + (rk[i] & M)
+        lim = W - w
+        while j >= 0 and rw[j] > lim:
+            j -= 1
+        if j >= 0:
+            t = v + (right[j] & M)
             if t > ans:
                 ans = t
     return ans
@@ -364,10 +403,13 @@ def solve_frontier(items, W):
 def _group_equal_weights(items, W):
     """For each weight, only the best floor(W/w) values can ever be used
     (exchange argument: in an optimal set, k items of one weight are the
-    k most valuable of that weight).  Drops the rest."""
+    k most valuable of that weight).  Drops the rest.  The top values
+    per weight come from heapq.nlargest, which beats sorting a bucket
+    that is much larger than the number kept."""
     buckets = [[] for _ in range(W + 1)]
+    apps = [b.append for b in buckets]
     for w, v in items:
-        buckets[w].append(v)
+        apps[w](v)
     out = []
     ap = out.append
     for w in range(1, W + 1):
@@ -376,8 +418,7 @@ def _group_equal_weights(items, W):
             continue
         t = W // w
         if len(vs) > t:
-            vs.sort(reverse=True)
-            vs = vs[:t]
+            vs = nlargest(t, vs)
         for v in vs:
             ap((w, v))
     return out
@@ -421,29 +462,34 @@ def solve_case(items, W, base, sums=None):
     costW = n * (W + 1)
     costV = n * (sumV + 1)
     if costW <= 2000000 and costW <= costV:
-        # Weight-DP branch.  Branch and bound first on a small node
+        # Weight-DP branch.  Branch and bound first on a small probe
         # budget: where the fractional bound is tight it solves the case
         # in a few hundred nodes (measured: 250-item sparse case in 554
         # nodes, 0.8 ms vs 12 ms for the SWAR); on abort the SWAR runs.
+        # The probe is 1500 nodes: every measured solvable shape needs
+        # at most ~900, while the hopeless shapes (near-proportional
+        # values, ~13k nodes) abort cheaply instead of burning 2500.
         if 10000 <= costW and n <= 600:
             try:
-                return base + solve_bandb(items, W, budget=2500)
+                return base + solve_bandb(items, W, budget=1500)
             except _Abort:
                 pass
         return base + solve_weight_swar(items, W, sumV, maxv)
     if costV <= 2000000:
         # Value-DP branch.  Same speculative branch and bound, smaller
-        # budget: it solves the small-value shapes (values 0..10) in
-        # ~100-350 nodes; the large-value shapes abort cheaply.
-        if 10000 <= costV and n <= 600:
+        # scope: it solves the small-value shapes (values 0..10, n <=
+        # 150) in ~100-500 nodes; the large-n small-value shapes (the
+        # 500-item values-1..4 cases) never solve in B&B, so they skip
+        # the probe entirely and go straight to the value DP.
+        if 10000 <= costV and n <= 150:
             try:
-                return base + solve_bandb(items, W, budget=600)
+                return base + solve_bandb(items, W, budget=1500)
             except _Abort:
                 pass
         return base + solve_value(items, W, sumV, sumW)
     if n <= 32:
         try:
-            return base + solve_bandb(items, W)
+            return base + solve_bandb(items, W, budget=1200)
         except _Abort:
             return base + solve_mitm(items, W)
     if costW <= 8000000:
@@ -465,12 +511,15 @@ def solve_all(nums):
         W = nums[p + 1]
         p += 2
         if N < 32:
-            # Small case: the classic two-pass loop is cheaper than the
-            # slicing + C-call overhead of the vectorized path for a
-            # handful of items.
+            # Small case: one pass builds the usable items and tracks
+            # the sums, so no second pass and no recomputation in
+            # solve_case is needed.
             base = 0
             uw = 0
             uv = 0
+            maxv = 0
+            items = []
+            iap = items.append
             q = p
             for _ in range(N):
                 w = nums[q]
@@ -485,34 +534,27 @@ def solve_all(nums):
                     continue
                 uw += w
                 uv += v
+                if v > maxv:
+                    maxv = v
+                iap((w, v))
+            p = q
             if uw <= W:
                 ap(base + uv)
-                p = q
                 continue
-            items = []
-            iap = items.append
-            q = p
-            for _ in range(N):
-                w = nums[q]
-                v = nums[q + 1]
-                q += 2
-                if 0 < w <= W and v > 0:
-                    iap((w, v))
-            p = q
-            ap(solve_case(items, W, base))
+            ap(solve_case(items, W, base, (uv, uw, maxv)))
             continue
         q = p + 2 * N
         ws = nums[p:q:2]
         vs = nums[p + 1:q:2]
+        uw = sum(ws)
+        if uw <= W:
+            # Every weight is >= 0, so the total bounds each one: every
+            # usable item fits, zero-weight items included.
+            ap(sum(vs))
+            p = q
+            continue
         if max(ws) <= W and min(ws) > 0:
             # Every item is usable and has positive weight.
-            uw = sum(ws)
-            uv = sum(vs)
-            if uw <= W:
-                # Bound (4): every usable item fits, take them all.
-                ap(uv)
-                p = q
-                continue
             items = [(w, v) for w, v in zip(ws, vs) if v > 0]
             if items:
                 sums = (sum(map(itemgetter(1), items)),
@@ -524,6 +566,30 @@ def solve_all(nums):
             p = q
             continue
         # Slow path: some overweight items or zero-weight items.
+        # Scan first: if every usable item fits, the answer is the sum
+        # of their values and no items list is needed.  The scan bails
+        # out as soon as the usable weight exceeds W (a few hundred
+        # items on the sparse shapes), so it costs ~nothing when the
+        # case does need the DP.
+        sw = 0
+        sv = 0
+        base = 0
+        fits = True
+        for w, v in zip(ws, vs):
+            if w == 0:
+                base += v
+                continue
+            if w > W or v == 0:
+                continue
+            sw += w
+            if sw > W:
+                fits = False
+                break
+            sv += v
+        if fits:
+            ap(base + sv)
+            p = q
+            continue
         items = [(w, v) for w, v in zip(ws, vs) if 0 < w <= W and v > 0]
         base = 0
         if min(ws) == 0:
